@@ -14,4 +14,4 @@ path = "../noble-hci"
 
 [config.main]
 sha256 = "e4e5a484be171cf32ea9d7b132a1bec5c12c31c65965082c01c7ea23e1e63580"
-schemas = "noble-services 0.1.2, noble 0.3.0"
+schemas = "noble-services 0.1.2, noble 0.3.1"
