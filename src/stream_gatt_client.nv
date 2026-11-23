@@ -1,0 +1,123 @@
+// src/stream_gatt_client.nv — the Central's side of the stream service, for a program on a PC.
+//
+// The service (src/stream_gatt.nv) carries the octets of a byte-oriented protocol and knows nothing of what is in them, and so does this
+// client: it finds the service on a connection, settles the ATT_MTU, subscribes to the characteristic, writes the octets that wait in
+// the program's `StreamPort` to it without response in pieces of ATT_MTU - 3 octets, and gives the octets of the notifications to the
+// port.  One call of `service` is one turn of that, and a program calls it in the loop that is its link:
+//
+//   let opened = stream_gatt_client.open(var ble, conn)
+//   ...
+//   let turn = stream_gatt_client.service(var ble, opened.peer, var port, 5)
+//
+// FLOW CONTROL.  A piece is written only while the Host's backlog of the link (`Adapter.tx_backlog`) is under `BACKLOG_PIECES`, so the
+// octets of a slow link wait in the port, which is the program's to size and to drop from.  An octet that arrives while the port has no
+// room is dropped and counted in `StreamTurn.dropped`.  The notifications arrive as events of the Host, a few each turn
+// (`noble.CONFIG.EVENT_QUEUE`, the key `event_queue`), and one that finds the queue full is dropped by the Host and counted in
+// `Event.Dropped`; the program's config file gives the queue room for the pieces of its largest frame.
+
+use noble
+use stream_gatt
+
+// The service on a connection: the link, the characteristic and the ATT_MTU the link settled on.
+pub @value
+struct StreamPeer
+    conn: noble.ConnId
+    chr: noble.Attr
+    mtu: Int
+
+// What `open` answers: the status, and the peer when it is ok.
+pub @value
+struct StreamOpen
+    status: noble.Status
+    peer: StreamPeer
+
+// What one turn of `service` did.
+pub @value
+struct StreamTurn
+    // Octets written to the characteristic.
+    sent: Int
+    // Octets of notifications given to the port.
+    received: Int
+    // Octets of notifications the port had no room for.
+    dropped: Int
+    // Whether the link went in this turn.
+    lost: Bool
+
+// The most pieces one turn writes and the most events it takes, so that a link that never goes quiet cannot hold the caller.
+pub const TURN_PIECES = 8
+pub const TURN_EVENTS = 16
+
+// Finds the stream service on `conn`, settles the ATT_MTU and subscribes to the characteristic's notifications.
+pub @tier(app)
+fn open<T: HciLink[e], P: HostPolicy[f], B: BondStore[g]>(var ble: noble.Adapter<T, P, B>,
+                                                          conn: noble.ConnId) -> StreamOpen [e, f, g, async, time, mutate]
+    // cov: skip — drives a Controller; the `ros2` examples of the package noble-examples have a test, `stream_pair_tests.nv`, that joins two Hosts and runs it
+    let blank = noble.Attr { handle: 0, props: 0, cccd: 0 }
+    let none = StreamPeer { conn: conn, chr: blank, mtu: 23 }
+    let found = ble.discover(conn, stream_gatt.service_uuid())
+    if not found.is_ok()
+        return StreamOpen { status: found, peer: none }
+    match ble.find_char(conn, stream_gatt.service_uuid(), stream_gatt.char_uuid())
+        None      =>
+            return StreamOpen { status: noble.failed(noble.LAYER_LOCAL, noble.E_NOT_FOUND), peer: none }
+        Some(chr) =>
+            let exchanged = ble.exchange_mtu(conn)
+            if not exchanged.is_ok()
+                return StreamOpen { status: exchanged, peer: none }
+            var mtu = 23
+            match ble.conn_info(conn)
+                Some(info) =>
+                    mtu = info.mtu as Int
+                None       => ()
+            let subscribed = ble.subscribe(conn, chr, noble.NOTIFY, noble.Security.Open)
+            if not subscribed.is_ok()
+                return StreamOpen { status: subscribed, peer: none }
+            StreamOpen { status: noble.ok(), peer: StreamPeer { conn: conn, chr: chr, mtu: mtu } }
+
+// One turn of the stream: the pieces of the port's octets that the Host's backlog allows are written, then the Host is turned for up
+// to `wait_ms` for its events, and the notifications of the characteristic go to the port.
+pub @tier(app)
+fn service<T: HciLink[e], P: HostPolicy[f], B: BondStore[g], Q: StreamPort[h]>(var ble: noble.Adapter<T, P, B>,
+                                                                               peer: StreamPeer,
+                                                                               var port: Q,
+                                                                               wait_ms: Int) -> StreamTurn [e, f, g, h, async, time, mutate]
+    // cov: skip — drives a Controller; the `ros2` examples of the package noble-examples have a test, `stream_pair_tests.nv`, that joins two Hosts and runs it
+    var sent = 0
+    var received = 0
+    var dropped = 0
+    var lost = false
+    let room = stream_gatt.piece_bytes(peer.mtu)
+    for _w in 0..TURN_PIECES
+        let waiting = port.port_tx_len()
+        if waiting == 0 or ble.tx_backlog(peer.conn) >= stream_gatt.BACKLOG_PIECES
+            break
+        var n = waiting
+        if n > room
+            n = room
+        var v: noble.Value = Vec.new()
+        for i in 0..n
+            let _ = v.push(port.port_tx_byte(i) as u8)
+        let wrote = ble.write_no_response(peer.conn, peer.chr, noble.Security.Open, var v)
+        if not wrote.is_ok()
+            break
+        port.port_tx_drop(n)
+        sent = sent + n
+    var wait = wait_ms
+    for _e in 0..TURN_EVENTS
+        match ble.wait_event(wait)
+            Some(Notification(conn, attr, indication, value)) =>
+                if attr == peer.chr.handle
+                    for i in 0..value.len()
+                        if port.port_rx(value[i] as Int)
+                            received = received + 1
+                        else
+                            dropped = dropped + 1
+            Some(Disconnected(conn, reason))                  =>
+                lost = true
+                break
+            Some(_)                                           => ()
+            None                                              =>
+                break
+        // The first event waited; the rest of the queue is taken without waiting.
+        wait = 0
+    StreamTurn { sent: sent, received: received, dropped: dropped, lost: lost }

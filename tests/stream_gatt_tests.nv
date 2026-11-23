@@ -1,0 +1,307 @@
+// tests/stream_gatt_tests.nv — the unit tests of src/stream_gatt.nv.
+//
+//   novo test tests/stream_gatt_tests.nv --config configs/smp.toml
+//
+// The service runs over a port of the test's own: `rx` collects the octets of the writes and `tx` holds the octets that wait to be sent, so
+// the pieces the service cuts the stream into can be put together and compared.  A write reaches the service the way the Host hands it
+// one, through `on_write`, and the pieces of the stream out go in `tick`.  The profile configs/smp.toml gives a value of the Host 244 bytes,
+// the size of a piece of the largest ATT_MTU; under a configuration where `attach` refuses (a value of 64 bytes and an ATT_MTU of 247) the
+// tests that need the attributes return.
+
+use std.test
+use host.{ host_blank, host_config }
+use noble
+use stream_gatt.{ BACKLOG_PIECES, StreamPort, StreamService, piece_bytes, stream_service, value_fits }
+
+var rx: Vec[u8; 600] = Vec.new()
+var tx: Vec[u8; 600] = Vec.new()
+var rx_room          = 600
+var forgets          = 0
+
+@value
+struct TestPort
+    id: Int
+
+impl StreamPort[mutate] for TestPort
+    @tier(embedded)
+    fn port_rx(var self, b: Int) -> Bool [mutate]
+        if rx.len() >= rx_room
+            return false
+        let _ = rx.push(b as u8)
+        true
+
+    @tier(embedded)
+    fn port_tx_len(self) -> Int [mutate]
+        tx.len()
+
+    @tier(embedded)
+    fn port_tx_byte(self, i: Int) -> Int [mutate]
+        tx[i] as Int
+
+    @tier(embedded)
+    fn port_tx_drop(var self, n: Int) [mutate]
+        let left = tx.len() - n
+        for i in 0..left
+            tx[i] = tx[i + n]
+        for _k in 0..n
+            let _ = tx.pop()
+
+    @tier(embedded)
+    fn port_forget(var self) [mutate]
+        forgets = forgets + 1
+        rx.clear()
+        tx.clear()
+
+fn fresh() [mutate]
+    rx.clear()
+    tx.clear()
+    rx_room = 600
+    forgets = 0
+
+fn host() -> noble.Host
+    host_blank(host_config(1, ['n', 'o', 'b', 'l', 'e']))
+
+fn attached(var h: noble.Host) -> StreamService<TestPort>
+    var s = stream_service(TestPort { id: 0 }, noble.Access.Open)
+    test.assert(s.attach(var h).is_ok())
+    s
+
+// `n` octets that wait to be sent: 0, 1, 2, ... modulo 251.
+fn load_tx(n: Int) [mutate]
+    for i in 0..n
+        let _ = tx.push((i % 251) as u8)
+
+// One write command of `n` octets of 5s to the service.
+fn write(var svc: StreamService<TestPort>, n: Int) -> Int [mutate]
+    var v: noble.Value = Vec.new()
+    for _i in 0..n
+        let _ = v.push(5)
+    svc.on_write(noble.no_conn(), svc.chr.handle, var v)
+
+// The total octets of the notifications in `out`.
+fn queued(out: noble.Outbox) -> Int
+    var n = 0
+    for i in 0..out.len()
+        match out[i]
+            Notify(conn, attr, v) =>
+                n = n + v.len()
+            _                     => test.fail("only notifications are queued")
+    n
+
+// The service sees the client subscribe: the Host's event for the descriptor write.
+fn subscribe(var svc: StreamService<TestPort>, mode: Int) -> Bool [mutate]
+    var out: noble.Outbox = Vec.new()
+    svc.on_event(noble.Event.Subscribed(noble.no_conn(), svc.chr.handle, mode as u8), var out)
+
+@test
+fn test_the_service_is_one_characteristic_that_is_written_without_response_and_notified() [mutate]
+    if not value_fits()
+        return
+    fresh()
+    var h = host()
+    let before = list.len(h.link.db.attributes)
+    let svc = attached(var h)
+    test.assert_eq(list.len(h.link.db.attributes), before + 4)
+    test.assert_eq(svc.chr.props as Int, noble.PROP_WRITE_NO_RESPONSE | noble.PROP_NOTIFY)
+    test.assert(svc.chr.cccd != 0)
+
+    test.case("the UUIDs are 7A3B0001 and 7A3B0002 of one base")
+    let su = noble.uuid_octets(stream_gatt.service_uuid())
+    test.assert_eq(list.len(su), 16)
+    test.assert_eq(su[0] as Int, 0x00)
+    test.assert_eq(su[1] as Int, 0x1A)
+    test.assert_eq(su[12] as Int, 0x01)
+    test.assert_eq(su[15] as Int, 0x7A)
+    let cu = noble.uuid_octets(stream_gatt.char_uuid())
+    test.assert_eq(cu[12] as Int, 0x02)
+    test.assert_eq(cu[15] as Int, 0x7A)
+
+@test
+fn test_a_write_is_octets_of_the_stream_and_a_full_port_drops_and_counts() [mutate]
+    if not value_fits()
+        return
+    fresh()
+    var h = host()
+    var svc = attached(var h)
+
+    test.case("the octets of a write reach the port in order")
+    test.assert_eq(write(var svc, 10), 0)
+    test.assert_eq(rx.len(), 10)
+    test.assert_eq(svc.written(), 10)
+    test.assert_eq(svc.dropped(), 0)
+
+    test.case("an octet the port has no room for is dropped and counted")
+    rx_room = 12
+    test.assert_eq(write(var svc, 5), 0)
+    test.assert_eq(rx.len(), 12)
+    test.assert_eq(svc.written(), 12)
+    test.assert_eq(svc.dropped(), 3)
+
+    test.case("a write to another attribute is left to the product")
+    var v: noble.Value = Vec.new()
+    let _ = v.push(1)
+    test.assert_eq(svc.on_write(noble.no_conn(), svc.chr.handle + 9, var v), noble.NOT_HANDLED)
+
+@test
+fn test_the_stream_out_is_cut_into_pieces_of_the_mtu_and_only_while_subscribed() [mutate]
+    if not value_fits()
+        return
+    fresh()
+    var h = host()
+    var svc = attached(var h)
+    load_tx(600)
+    var out: noble.Outbox = Vec.new()
+
+    test.case("nothing is queued before the client subscribes, and the octets wait")
+    svc.tick(0, var out)
+    test.assert_eq(out.len(), 0)
+    test.assert_eq(tx.len(), 600)
+    test.assert_eq(svc.held_back(), 1)
+
+    test.case("a piece is 20 octets until the ATT_MTU is known")
+    test.assert(subscribe(var svc, 1))
+    test.assert(svc.is_subscribed())
+    svc.tick(0, var out)
+    test.assert_eq(out.len(), BACKLOG_PIECES)
+    test.assert_eq(queued(out), 2 * 20)
+    test.assert_eq(tx.len(), 600 - 40)
+
+    test.case("with the ATT_MTU of 247 a piece is the largest the value holds, in order")
+    svc.set_mtu(247)
+    var out2: noble.Outbox = Vec.new()
+    svc.tick(0, var out2)
+    test.assert_eq(out2.len(), BACKLOG_PIECES)
+    test.assert_eq(queued(out2), 2 * piece_bytes(247))
+    match out2[0]
+        Notify(conn, attr, v) =>
+            test.assert_eq(v[0] as Int, 40)
+            test.assert_eq(v.len(), piece_bytes(247))
+        _                     => test.fail("a notification")
+
+    test.case("the client that unsubscribes stops the stream, the counters say how much went")
+    test.assert(subscribe(var svc, 0))
+    var out3: noble.Outbox = Vec.new()
+    svc.tick(0, var out3)
+    test.assert_eq(out3.len(), 0)
+    test.assert_eq(svc.notified(), 40 + 2 * piece_bytes(247))
+
+@test
+fn test_the_backlog_of_the_host_holds_the_stream_back() [mutate]
+    if not value_fits()
+        return
+    fresh()
+    var h = host()
+    var svc = attached(var h)
+    svc.set_mtu(247)
+    test.assert(subscribe(var svc, 1))
+    load_tx(600)
+
+    test.case("a backlog of the size the service allows queues nothing")
+    svc.set_backlog(BACKLOG_PIECES)
+    var out: noble.Outbox = Vec.new()
+    svc.tick(0, var out)
+    test.assert_eq(out.len(), 0)
+    test.assert_eq(tx.len(), 600)
+    test.assert_eq(svc.held_back(), 1)
+
+    test.case("one packet of room queues one piece")
+    svc.set_backlog(BACKLOG_PIECES - 1)
+    svc.tick(0, var out)
+    test.assert_eq(out.len(), 1)
+    test.assert_eq(tx.len(), 600 - piece_bytes(247))
+
+    test.case("a short stream is one piece of what waits, and then nothing is held back")
+    tx.clear()
+    load_tx(7)
+    svc.set_backlog(0)
+    var out2: noble.Outbox = Vec.new()
+    let held = svc.held_back()
+    svc.tick(0, var out2)
+    test.assert_eq(queued(out2), 7)
+    var out3: noble.Outbox = Vec.new()
+    svc.tick(0, var out3)
+    test.assert_eq(out3.len(), 0)
+    test.assert_eq(svc.held_back(), held)
+
+@test
+fn test_a_link_that_comes_and_goes_clears_the_stream() [mutate]
+    if not value_fits()
+        return
+    fresh()
+    var h = host()
+    var svc = attached(var h)
+    svc.set_mtu(247)
+    test.assert(subscribe(var svc, 1))
+    load_tx(30)
+    var out: noble.Outbox = Vec.new()
+
+    test.case("a connection resets the ATT_MTU, the subscription and the port")
+    let conn = noble.no_conn()
+    let _ = svc.on_event(noble.Event.Connected(conn,
+        noble.Role.Peripheral,
+        noble.Addr { kind: 0, octets: [1, 2, 3, 4, 5, 6] },
+        noble.conn_params_default()),
+    var out)
+    test.assert(not svc.is_subscribed())
+    test.assert_eq(tx.len(), 0)
+    test.assert_eq(forgets, 1)
+
+    test.case("a disconnection does the same and the service has no peer")
+    test.assert(subscribe(var svc, 1))
+    load_tx(30)
+    let _ = svc.on_event(noble.Event.Disconnected(conn, noble.ok()), var out)
+    test.assert(not svc.is_subscribed())
+    test.assert_eq(tx.len(), 0)
+    test.assert_eq(forgets, 2)
+
+    test.case("an event that is not the service's is left alone, and a subscription to another attribute is not its own")
+    test.assert(not svc.on_event(noble.Event.Ready, var out))
+    var other: noble.Outbox = Vec.new()
+    test.assert(not svc.on_event(noble.Event.Subscribed(conn, svc.chr.handle + 9, 1), var other))
+    test.assert(not svc.is_subscribed())
+
+@test
+fn test_a_value_that_cannot_hold_a_piece_of_the_largest_mtu_is_refused() [mutate]
+    fresh()
+    var h = host()
+    var s = stream_service(TestPort { id: 0 }, noble.Access.Open)
+    test.assert_eq(s.attach(var h).is_ok(), value_fits())
+    test.assert_eq(piece_bytes(0), 1)
+    test.assert_eq(piece_bytes(23), 20)
+    test.assert_eq(piece_bytes(1000), noble.CONFIG.ATT_VALUE_BYTES)
+
+// How many one-attribute services a Host's database takes.
+fn capacity() -> Int
+    var h = host()
+    var n = 0
+    for _i in 0..2000
+        if h.add_service(noble.uuid16(0x1800 + n)).status.is_ok()
+            n = n + 1
+        else
+            break
+    n
+
+@test
+fn test_a_database_with_no_room_refuses_the_service_in_the_service_and_in_the_characteristic() [mutate]
+    if not value_fits()
+        return
+    fresh()
+    let full = capacity()
+    test.assert(full > 2)
+
+    test.case("a database that has no room for the service's own attribute refuses it")
+    var h = host()
+    for i in 0..full
+        test.assert(h.add_service(noble.uuid16(0x1800 + i)).status.is_ok())
+    var s = stream_service(TestPort { id: 0 }, noble.Access.Open)
+    test.assert(not s.attach(var h).is_ok())
+
+    test.case("a database that has room for the service and not for the characteristic refuses it")
+    var h2 = host()
+    for i in 0..full - 2
+        test.assert(h2.add_service(noble.uuid16(0x1800 + i)).status.is_ok())
+    var s2 = stream_service(TestPort { id: 0 }, noble.Access.Open)
+    test.assert(not s2.attach(var h2).is_ok())
+
+    test.case("the connection the service is on is none until a Central connects")
+    test.assert_eq(s2.peer().slot as Int, noble.no_conn().slot as Int)

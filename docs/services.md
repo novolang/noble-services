@@ -50,6 +50,17 @@ No module of `noble` imports a module of this package, and the services import n
    (`att_value_bytes` at least `max_att_mtu` - 3).  `smp_gatt_client` is the Central's side for a PC (`open`, `send`, `receive`).
    `orbit/noble-examples/pc/fota_product.nv` is a product with the service over `mcumgr-nv` and the bootloader of `orbit/novoboot`.
 
+10. **An octet stream.**  `stream_gatt` (7A3B0001-5C2D-4E1F-9A8B-6D4C3E2F1A00) carries the octets of a byte-oriented protocol, with the shape of
+    `smp_gatt` and no engine: one characteristic that the client writes without response and that notifies.  The product's `StreamPort`
+    takes the octets of each write (`port_rx`, false when it has no room: the octet is dropped and counted) and holds the octets that wait
+    to be sent (`port_tx_len`, `port_tx_byte`, `port_tx_drop`); the service queues them as notifications of ATT_MTU - 3 bytes, oldest first,
+    while the client has subscribed and the Host's backlog is under `BACKLOG_PIECES` (2).  A write has no flow control; a notification has
+    the Host's credits: the product reads `ble.tx_backlog(svc.peer())` before each turn and tells the service with `set_backlog`.  The
+    characteristic is bound to a function, as `smp_gatt`'s is, so the product's policy gives `on_write` to the service, and `set_mtu` and
+    `peer` let the product tell it the link's ATT_MTU.  `stream_gatt_client` is the Central's side for a PC: `open` finds the service,
+    settles the ATT_MTU and subscribes, and `service` is one turn of the stream over a port of the program's.  `value_fits` is as for
+    `smp_gatt`.  `ros2-nv` carries the framed session of Micro XRCE-DDS on it (the `ros2` examples of the package noble-examples).
+
 Every `<service>_client` module is the Collector side of the service of the same name.
 
 ## Policy hooks
