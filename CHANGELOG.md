@@ -4,6 +4,10 @@ Every published version, newest first. This file is on the publish
 allow-list, so it travels with the package: it is the only thing a
 consumer deciding whether to upgrade can read.
 
+## Unreleased
+
+2026-11-23: `stream_gatt` states what the Data Length Extension is to a stream: a piece of 244 octets is one Link Layer PDU only on a link that was asked for 251-octet payloads, and the Hosts of a stream ask with `default_data_length = 251` of noble's [noble] section.
+
 ## 0.1.2 — 2026-11-17
 
 2026-11-23: `stream_gatt` is an octet stream over GATT (service 7A3B0001-5C2D-4E1F-9A8B-6D4C3E2F1A00, one characteristic 7A3B0002-5C2D-4E1F-9A8B-6D4C3E2F1A00 that is written without response and notifies), the shape of `smp_gatt` without the SMP engine: a write gives its octets to the product's `StreamPort`, and the octets that wait in the port are queued as notifications of ATT_MTU - 3 bytes while the client has subscribed and the Host's backlog (`Adapter.tx_backlog`, set with `set_backlog`) is under `BACKLOG_PIECES`.  `stream_gatt_client` is the Central's side for a PC: `open` finds the service, settles the ATT_MTU and subscribes, and `service` writes the port's octets in pieces and gives the notifications to the port, one turn at a time.  The first carries the framed session of `ros2-nv` .  `stream_gatt` needs `noble` with `Adapter.tx_backlog`.  The tests are `tests/stream_gatt_tests.nv` (6, run with `--config configs/smp.toml`); the client is run by `stream_pair_tests.nv` of the `ros2` examples of noble-examples, which joins two Hosts.

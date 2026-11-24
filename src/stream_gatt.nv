@@ -22,6 +22,13 @@
 // piece only while the backlog is under `BACKLOG_PIECES`: the octets it did not queue stay in the port, and the stream slows to the
 // rate at which the Controller completes packets.  A piece is queued only while the client has subscribed.
 //
+// THE DATA LENGTH.  A piece of 244 octets goes in one Link Layer PDU only when the link has the Data Length Extension.  A link that was
+// not asked for it keeps the 27 octets of Bluetooth 4.0, and the same piece is ten PDUs, each of which the Central and the Peripheral
+// exchange in an event of its own: an air capture of the ROS 2 stream measured it (no Data Length Update was made, 8,300 octets a second
+// one way).  Both Hosts of a stream ask for the long payload at start: the key `default_data_length = 251` of the [noble] section (the
+// Host writes LE Write Suggested Default Data Length, and the Controller starts the procedure on each connection).  The service itself
+// asks for nothing; it works at 27 octets, slower.
+//
 // A write arrives through the product's policy, as it does for `smp_gatt`: the characteristic is bound to a function (`bind_function`), so
 // `HostPolicy.on_write` hands the octets of each write command to `StreamService.on_write` inside the Host's turn, and a burst of
 // writes does not wait in the Host's queue of four events.  The product keeps the ATT_MTU with `set_mtu`
