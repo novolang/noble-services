@@ -4,7 +4,7 @@ Every published version, newest first. This file is on the publish
 allow-list, so it travels with the package: it is the only thing a
 consumer deciding whether to upgrade can read.
 
-## Unreleased
+## 0.1.3 — 2026-11-25
 
 2026-11-23: `stream_gatt` states what the Data Length Extension is to a stream: a piece of 244 octets is one Link Layer PDU only on a link that was asked for 251-octet payloads, and the Hosts of a stream ask with `default_data_length = 251` of noble's [noble] section.
 

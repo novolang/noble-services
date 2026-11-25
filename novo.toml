@@ -1,6 +1,6 @@
 [package]
 name        = "noble-services"
-version     = "0.1.2"
+version     = "0.1.3"
 description = "The generic GATT services and profiles of the noble Bluetooth Low Energy stack: Device Information, Battery, Heart Rate, HID over GATT, Current Time, Link Loss, the cycling, running and fitness services, the health sensors, the sensor control and the Nordic UART Service, each with the policy hooks a product plugs its decisions into, and the client of each.  Runs over the noble Host."
 license     = "Apache-2.0"
 stability   = "experimental"
